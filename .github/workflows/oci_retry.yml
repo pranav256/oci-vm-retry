@@ -9,7 +9,7 @@ permissions:
 
 concurrency:
   group: oci-retry            # Only one run allowed for the ARM retry loop
-  cancel-in-progress: true    # Replace duplicate/manual runs instead of queueing them
+  cancel-in-progress: false
 
 jobs:
   retry:
@@ -28,7 +28,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install OCI SDK
-        run: pip install oci
+        run: python -m pip install -r requirements.txt
 
       - name: Set up OCI credentials
         env:
@@ -55,20 +55,28 @@ jobs:
           EOF
 
       - name: Run OCI retry script
-        # Script succeeds (exit 0)  → next step auto-disables the workflow
-        # Timeout expires (exit 124) → treated as failure, triggers next Job
-        # timeout 19800s = 330 min, 25 min less than job timeout 355 min (buffer for setup steps)
         id: run_script
-        continue-on-error: true
         env:
           PYTHONUNBUFFERED: "1"
           OCI_COMPARTMENT_ID: ${{ secrets.OCI_COMPARTMENT_ID }}
           OCI_SSH_PUBLIC_KEY: ${{ secrets.OCI_SSH_PUBLIC_KEY }}
           OCI_INSTANCE_NAME: streamlit-server
-        run: timeout 19800 python oci_retry.py
+        run: |
+          set +e
+          python oci_retry.py --max-runtime 19800
+          result=$?
+          set -e
+          echo "exit_code=$result" >> "$GITHUB_OUTPUT"
+
+      - name: Save connection details
+        if: always() && hashFiles('instance-arm.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: instance-arm
+          path: instance-arm.json
 
       - name: Auto-disable workflow on success
-        if: steps.run_script.outcome == 'success'
+        if: steps.run_script.outputs.exit_code == '0'
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -77,8 +85,8 @@ jobs:
             "/repos/${GITHUB_REPOSITORY}/actions/workflows/oci_retry.yml/disable"
           echo "Workflow auto-disabled"
 
-      - name: Trigger next Job (seamless relay)
-        if: steps.run_script.outcome != 'success'
+      - name: Continue waiting in the next run
+        if: steps.run_script.outputs.exit_code == '75'
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -96,3 +104,15 @@ jobs:
           done
           echo "Unable to dispatch the next retry job" >&2
           exit 1
+
+      - name: Report failure
+        if: always() && steps.run_script.outputs.exit_code != '' && steps.run_script.outputs.exit_code != '0' && steps.run_script.outputs.exit_code != '75'
+        env:
+          SCRIPT_EXIT_CODE: ${{ steps.run_script.outputs.exit_code }}
+        run: |
+          echo "::error::OCI retry stopped with exit code ${SCRIPT_EXIT_CODE}. Fix the reported error before starting it again."
+          exit "$SCRIPT_EXIT_CODE"
+
+      - name: Remove OCI credentials
+        if: always()
+        run: rm -f ~/.oci/oci_api_key.pem ~/.oci/config

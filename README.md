@@ -1,346 +1,173 @@
-# OCI Free VM Retry Script | OCI 免費 VM 搶機腳本
+# OCI VM Retry
 
-Automated retry scripts to claim Oracle Cloud Always Free VMs (ARM A1.Flex / x86 E2.1.Micro) via GitHub Actions — no need to keep your computer on 24/7.
+Create one Ubuntu server on an Oracle Cloud Always Free eligible shape, retry when capacity is unavailable, and get the public IP and SSH command when it is ready. Run locally or with the included GitHub Actions workflows.
 
-🌐 [English](#english) | [繁體中文](#繁體中文)
+| Command | Shape | Resources | OS |
+| --- | --- | --- | --- |
+| `python oci_retry.py` | `VM.Standard.A1.Flex` (ARM) | 1 OCPU, 6 GB RAM, 50 GB boot volume | Ubuntu 24.04 |
+| `python oci_retry_micro.py` | `VM.Standard.E2.1.Micro` (x86) | Shared CPU, 1 GB RAM, 50 GB boot volume | Ubuntu 22.04 |
 
----
+## Why a month of retries can still produce no server
 
-<a name="english"></a>
-# English
+An `Out of host capacity` response means Oracle has no capacity for that request. Retrying does not reserve a place in a queue or guarantee a server by any date. This project tries the availability domains that support the selected shape, leaves fault-domain placement to Oracle, and distinguishes capacity shortages from errors you need to fix. See [Oracle's capacity troubleshooting](https://docs.oracle.com/en-us/iaas/Content/Compute/Tasks/troubleshooting-out-of-host-capacity.htm).
 
-## Two Scripts
+Always Free compute must be created in your **home region**. Oracle currently documents an A1 allowance equivalent to **2 OCPUs and 12 GB RAM total per Always Free tenancy**, up to two Micro instances, and **200 GB of combined boot and block volumes in the home region**. Existing volumes, including retained volumes from deleted servers, count toward that storage budget. Check your account's usage before running both workflows. [Oracle Always Free resources](https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm)
 
-| Script | Instance Type | Spec | Architecture |
-|--------|--------------|------|--------------|
-| `oci_retry.py` | VM.Standard.A1.Flex | 1 OCPU / 6 GB RAM / 100 GB disk | ARM (Ampere / aarch64) |
-| `oci_retry_micro.py` | VM.Standard.E2.1.Micro | 1 OCPU / 1 GB RAM / 50 GB disk | x86 |
+## 1. Create and keep your SSH key
 
-Both are part of the Oracle Always Free tier. The ARM script uses half of Oracle's documented Always Free Ampere A1 allowance: 1 OCPU + 6 GB memory. Micro remains available for up to 2 instances.
+If you already configured `OCI_SSH_PUBLIC_KEY`, keep using its matching private key. Generating a new pair does not grant access to an existing server.
 
-> 📌 **Always Free reference (June 15, 2026):** Oracle's official Always Free page documents Ampere A1 as **2 OCPUs + 12 GB RAM** per tenancy, and free boot volume + block volume storage as **200 GB total per region**.
-> Official source: https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm
+Otherwise, in Windows PowerShell:
 
----
-
-## Configuration
-
-The scripts read account-specific values from environment variables. In GitHub Actions, set the matching repository secrets listed below.
-
-### ARM script: `oci_retry.py`
-
-```python
-ARM_OCPUS = 1
-ARM_MEMORY_IN_GBS = 6
-BOOT_VOLUME_SIZE_IN_GBS = 100
-RETRY_INTERVAL = 90  # Retry interval in seconds
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.ssh" | Out-Null
+ssh-keygen -t ed25519 -f "$env:USERPROFILE\.ssh\oci_server"
+Get-Content "$env:USERPROFILE\.ssh\oci_server.pub"
 ```
 
-> The ARM script now exposes `BOOT_VOLUME_SIZE_IN_GBS` as a configuration variable. The default is `100 GB`, which is safer under the Always Free `200 GB` regional storage quota than the old `200 GB` default.
+Set `OCI_SSH_PUBLIC_KEY` to the complete `.pub` line. Keep `oci_server`, the **private SSH key**, on your computer and back it up securely. Do not overwrite an existing key at that path.
 
-### Micro script: `oci_retry_micro.py`
+There are two separate key pairs:
 
-```python
-BOOT_VOLUME_SIZE_IN_GBS = 50
-RETRY_INTERVAL = 90  # Retry interval in seconds
+| Key | Purpose | Where it belongs |
+| --- | --- | --- |
+| OCI API signing private key (`.pem`) | Allows the script to call Oracle APIs | Local OCI config or GitHub `OCI_PRIVATE_KEY` secret |
+| SSH private key (`oci_server`) | Logs you in to Ubuntu | Your computer only |
+| SSH public key (`oci_server.pub`) | Installed on the new server | `OCI_SSH_PUBLIC_KEY` |
+
+The OCI API signing key cannot be used to SSH into the instance.
+
+## 2. Configure and run
+
+### Local run
+
+Install Python 3.11 or newer and the pinned OCI SDK:
+
+```powershell
+python -m pip install -r requirements.txt
 ```
 
-> Each OCI account can have up to **2 free Micro instances**. To claim a second one, change `INSTANCE_NAME` to a different value (e.g. `"micro-server-2"`) so both instances can be identified separately in the OCI Console. The VCN and subnet are shared between instances automatically.
+In the OCI Console, open your user profile's **Tokens and keys → API keys**, add an API key pair, and save the downloaded private key. Copy the user, tenancy, fingerprint and region values from its configuration snippet.
 
-### Get Compartment ID (Tenancy OCID)
+Create `$env:USERPROFILE\.oci\config` with your values:
 
-**Purpose**: Tells Oracle which account to create resources under.
-
-1. Oracle Cloud Console → top-right avatar → **Tenancy: XXX**
-2. Or: top-left menu → **Identity & Security** → **Identity** → **Compartments** → click root
-3. Copy the OCID (format: `ocid1.tenancy.oc1..xxxxxx`)
-
-### Get SSH Public Key
-
-**Purpose**: Used to SSH into the instance after it's created.
-
-1. When creating an instance in Oracle Cloud, choose **Generate key pair** (Generate SSH key pair)
-2. Download two files:
-   - `*.key` or `*.pem` (private key — keep this safe, used for SSH login)
-   - `*.pub` (public key — paste into the script)
-3. Open the `.pub` file in a text editor, copy all content (starts with `ssh-rsa AAAA...`)
-
-Or generate your own key locally with `ssh-keygen`.
-
----
-
-### Script Behavior
-
-| Status | Description |
-|--------|-------------|
-| Initializing | Auto-creates VCN + subnet (skips if already exists) |
-| Retry loop | Attempts every `RETRY_INTERVAL` seconds |
-| Out of capacity | Prints ❌ and keeps retrying |
-| Network timeout | Prints ⚠️ and keeps retrying (won't crash) |
-| Success | Prints ✅ instance ID and stops automatically |
-
-## GitHub Actions — Automated 24/7 Retry (Recommended)
-
-No need to keep your computer running. GitHub Actions retries continuously, 24 hours a day.
-
-### How It Works
-
-```
-Job starts
-  └─ Attempts every 90 seconds for ~330 minutes (~220 tries)
-       ├─ Instance claimed → workflow auto-disables, done
-       └─ Timeout → immediately triggers next Job (virtually no gap)
-                        └─ Repeats...
-
-If the chain breaks: manually go to the Actions tab and click Run workflow again
+```ini
+[DEFAULT]
+user=ocid1.user.oc1..YOUR_USER
+fingerprint=YOUR_API_KEY_FINGERPRINT
+tenancy=ocid1.tenancy.oc1..YOUR_TENANCY
+region=YOUR_HOME_REGION
+key_file=C:/Users/YOU/.oci/oci_api_key.pem
 ```
 
-| Item | Details |
-|------|---------|
-| Duration per Job | ~330 minutes (~220 attempts) |
-| Relay method | Auto-triggers next Job on exit, virtually no gap |
-| Max concurrency | 1 active run; duplicate runs are replaced |
-| If chain breaks | Manually trigger from Actions tab |
-| After success | Workflow auto-disables — no manual action needed |
-| ARM vs Micro | Separate workflows, can run simultaneously |
+Keep the API private key at the `key_file` path. On Linux/macOS, use `~/.oci/config` and your private key's absolute path instead.
 
----
+Set the required environment variables, then run the read-only check:
 
-## Setup Steps
+```powershell
+$env:OCI_COMPARTMENT_ID = "ocid1.compartment.oc1..YOUR_COMPARTMENT"
+$env:OCI_SSH_PUBLIC_KEY = Get-Content -Raw "$env:USERPROFILE\.ssh\oci_server.pub"
+python oci_retry.py --check
+```
 
-### Step 1: Create a GitHub Repository
+The tenancy OCID can be used as the compartment ID when you want the root compartment. `--check` validates configuration, the public key and home region, then lists supported availability domains and the latest compatible Ubuntu image. It creates no cloud resources and does not prove that host capacity is available.
 
-Create a **public** repository (public repos get unlimited Actions minutes).
+Start the selected target:
 
-### Step 2: Generate OCI API Key
+```powershell
+python oci_retry.py
+# Or, for the smaller x86 server:
+python oci_retry_micro.py
+```
 
-1. Oracle Cloud Console → top-right avatar → **User settings**
-2. Left menu → **My profile** → top menu → **Tokens and keys** → **Add API key**
-3. Choose **Generate API key pair** → download the private key (`.pem` file)
-4. Click **Add** → from the configuration snippet, note these values:
-   - `user`, `fingerprint`, `tenancy`, `region`
+Keep your computer running for local retries. Avoid running local and Actions launchers for the same target at the same time.
 
-### Step 3: Set GitHub Secrets
+### GitHub Actions
 
-Go to your repository → **Settings** → **Secrets and variables** → **Actions** → **New repository secret**
+Publish these project files to your own repository. A fork is not required. In **Settings → Secrets and variables → Actions**, add these seven repository secrets:
 
-You need **7 secrets** in total:
+| Secret | Value |
+| --- | --- |
+| `OCI_USER` | User OCID from the API configuration snippet |
+| `OCI_FINGERPRINT` | API signing key fingerprint |
+| `OCI_TENANCY` | Tenancy OCID |
+| `OCI_REGION` | Home region identifier, such as `ap-mumbai-1` |
+| `OCI_PRIVATE_KEY` | Complete OCI API signing private key, including its BEGIN/END lines |
+| `OCI_COMPARTMENT_ID` | Target compartment OCID, or tenancy OCID for root |
+| `OCI_SSH_PUBLIC_KEY` | Complete public SSH key line from `oci_server.pub` |
 
-| Secret Name | Value | Where to Get It |
-|-------------|-------|----------------|
-| `OCI_USER` | `ocid1.user.oc1..xxxxxx` | Oracle Console → My profile → OCID |
-| `OCI_FINGERPRINT` | `xx:xx:xx:xx:xx` | Oracle Console → My profile → API keys → Fingerprint |
-| `OCI_TENANCY` | `ocid1.tenancy.oc1..xxxxxx` | Oracle Console → My profile → Tenancy OCID |
-| `OCI_REGION` | e.g. `ap-singapore-1` | Oracle Console top-right region name |
-| `OCI_PRIVATE_KEY` | Full contents of `.pem` file | Open the `.pem` from Step 2, copy everything (including `-----BEGIN/END PRIVATE KEY-----`) |
-| `OCI_COMPARTMENT_ID` | Tenancy or compartment OCID | The compartment where the instance and network will be created |
-| `OCI_SSH_PUBLIC_KEY` | Full contents of your SSH `.pub` file | The public key installed on the new instance |
+Open **Actions → OCI ARM Retry** or **OCI Micro Retry**, enable the workflow if needed, and click **Run workflow**. Your computer can be off. The workflows run separately; starting both can create one of each server and consumes both sets of resources.
 
-The workflow uses GitHub's built-in token with `actions: write` permission to relay the next run and disable itself after success. No `GH_PAT` is required.
+Each run waits for up to 330 minutes. Only a pending result starts another run. A ready server disables that target's workflow. Authentication, permission, quota and configuration failures stop visibly for you to fix. The built-in GitHub token handles relaying and disabling; no personal access token is needed. If GitHub stops the chain, start the workflow manually again.
 
-### Step 4: Push Code to GitHub
+## 3. Connect when the server is ready
+
+The script waits for a running instance and public IP, then prints the IP and SSH command. It also saves `instance-arm.json` or `instance-micro.json`. In Actions, open the successful run's **Summary** for connection commands or download its `instance-arm` / `instance-micro` artifact.
+
+To retrieve an existing target without launching anything:
+
+```powershell
+python oci_retry.py --status
+# Or:
+python oci_retry_micro.py --status
+```
+
+Use the reported public IP in Windows PowerShell, replacing `PUBLIC_IP`:
+
+```powershell
+ssh -i "$env:USERPROFILE\.ssh\oci_server" ubuntu@PUBLIC_IP
+```
+
+On Linux/macOS:
 
 ```bash
-git remote add origin https://github.com/your-username/your-repo.git
-git branch -M main
-git push -u origin main
+chmod 600 ~/.ssh/oci_server
+ssh -i ~/.ssh/oci_server ubuntu@PUBLIC_IP
 ```
 
-### Step 5: Start the Workflow
+Use the **matching local private SSH key**. The placeholder key path in the saved command must be replaced with your actual file path. Ubuntu's login user is `ubuntu`; do not use `root`.
 
-1. Go to your repository → **Actions** tab
-2. If the workflow shows as disabled, click **Enable workflow**
-3. Click **Run workflow** to trigger the first run manually
+For a Streamlit app you have installed and started on the server, open a local tunnel:
 
-ARM and Micro have separate workflows and can run simultaneously.
-
----
-
-## After Success
-
-Once an instance is claimed, the workflow **auto-disables** — no manual action needed.
-
-Go to Oracle Cloud Console → **Compute** → **Instances** → find your instance's public IP, then SSH in:
-
-```bash
-ssh -i private-key.pem ubuntu@your-public-ip
+```powershell
+ssh -i "$env:USERPROFILE\.ssh\oci_server" -L 8501:localhost:8501 ubuntu@PUBLIC_IP
 ```
 
----
+Keep that SSH session open and visit [localhost:8501](http://localhost:8501). The project provisions Ubuntu; it does not install Streamlit or deploy your application. The tunnel avoids opening port 8501 to the internet.
 
-## Notes
+## Commands and optional settings
 
-- OCI API credentials, the compartment ID, and SSH public key are stored in GitHub Secrets and never committed
-- `.pem` / `.key` / `.pub` files are in `.gitignore` and won't be tracked
+Both entrypoints accept the same flags:
 
----
----
+| Flag | Behavior |
+| --- | --- |
+| `--check` | Read-only configuration and compatibility check |
+| `--status` | Read-only lookup of an existing instance and connection details; never launches |
+| `--max-runtime SECONDS` | Maximum wait per run; defaults to `19800` |
 
-<a name="繁體中文"></a>
-# 繁體中文
+For local runs, these optional environment variables are available:
 
-## 兩種腳本
+| Variable | Default / behavior |
+| --- | --- |
+| `OCI_INSTANCE_NAME` | ARM target name: `streamlit-server` |
+| `OCI_INSTANCE_NAME_MICRO` | Micro target name: `micro-server` |
+| `OCI_SUBNET_ID` | Reuse an existing regional public subnet instead of creating the managed network |
+| `OCI_SSH_CIDR` | Source IPv4 CIDR for the managed SSH rule; defaults to `0.0.0.0/0`. On a new managed VCN, set your public IP plus `/32` to restrict SSH. Existing VCN rules are preserved; narrow any broader rules separately. |
 
-| 腳本 | 目標機型 | 規格 | 架構 |
-|------|---------|------|------|
-| `oci_retry.py` | VM.Standard.A1.Flex | 1 OCPU / 6 GB RAM / 100 GB 磁碟 | ARM (Ampere / aarch64) |
-| `oci_retry_micro.py` | VM.Standard.E2.1.Micro | 1 OCPU / 1 GB RAM / 50 GB 磁碟 | x86 |
+An existing subnet must allow public IP assignment, have a route through an enabled internet gateway, and allow your computer to reach TCP port 22 through its security rules. Keep target names stable so reruns can find the server already created.
 
-兩種都是 Oracle Always Free 永久免費方案。ARM 腳本使用 Oracle 官方 Always Free Ampere A1 配額的一半：`1 OCPU + 6 GB RAM`，Micro 則仍可最多建立 2 台。
+Exit codes are `0` for ready, `75` for pending capacity/provisioning or a temporary API/network failure, `1` for a fatal error, and `130` for interruption. Only `75` is relayed by Actions.
 
-> 📌 **官方參考（2026-06-15 起）：** Oracle 官方 Always Free 頁面明確寫明 Ampere A1 為每個 tenancy **2 OCPU + 12 GB RAM**，而免費的 boot volume + block volume 儲存總額則是 **每個 region 共 200 GB**。
-> 官方來源：https://docs.oracle.com/en-us/iaas/Content/FreeTier/freetier_topic-Always_Free_Resources.htm
+## Troubleshooting
 
----
+| Symptom | What to check |
+| --- | --- |
+| Repeated capacity responses | No server has been allocated. All supported ADs are tried; Oracle must supply capacity. There is no guaranteed completion date. |
+| Authentication or permission error | Check the API key, fingerprint, user/tenancy OCIDs and compartment permissions. Fix the error, then restart. |
+| Quota or limit error | Review **Limits, Quotas and Usage**, existing instances and boot/block volumes. Retained boot volumes still consume storage; preserve any data you need before deleting resources. |
+| SSH connection times out | Confirm the public IP, running state, internet-gateway route, TCP 22 security rules, and your current public IP if `OCI_SSH_CIDR` is restricted. Allow time for Ubuntu's first boot. |
+| `Permission denied (publickey)` | Use `ubuntu` and the private key matching `OCI_SSH_PUBLIC_KEY`. Check which key SSH uses with `ssh -v -i PATH_TO_KEY ubuntu@PUBLIC_IP`. |
+| SSH says the private key is too open | On Linux/macOS, run `chmod 600 PATH_TO_KEY`. On Windows, restrict the file's permissions to your user. |
+| Lost SSH private key | It cannot be recovered from the public key or Actions artifact. Use OCI's supported instance recovery tools to install a new public key. |
 
-## 腳本設定
-
-腳本會從環境變數讀取帳號相關設定；在 GitHub Actions 中，請設定下方列出的 repository secrets。
-
-### ARM 腳本：`oci_retry.py`
-
-```python
-ARM_OCPUS = 1
-ARM_MEMORY_IN_GBS = 6
-BOOT_VOLUME_SIZE_IN_GBS = 100
-RETRY_INTERVAL = 90  # 重試間隔（秒）
-```
-
-> ARM 腳本現在把 `BOOT_VOLUME_SIZE_IN_GBS` 抽成可調整的設定變數，預設為 `100 GB`。這比舊版 `200 GB` 更安全，較不容易一次把 Always Free 的 `200 GB` 區域儲存額度吃滿。
-
-### Micro 腳本：`oci_retry_micro.py`
-
-```python
-BOOT_VOLUME_SIZE_IN_GBS = 50
-RETRY_INTERVAL = 90  # 重試間隔（秒）
-```
-
-> 每個 OCI 帳號最多可以有 **2 台免費 Micro**。搶第二台時，將 `INSTANCE_NAME` 改成不同的名稱（例如 `"micro-server-2"`），方便在 OCI Console 區分。VCN 和子網路會自動共用，不需要另外建立。
-
-### 取得 Compartment ID（租用戶 OCID）
-
-**用途**：告訴 Oracle 要在哪個帳號下建立資源
-
-1. Oracle Cloud 主控台 → 右上角頭像 → **租用戶: XXX**
-2. 或：左上角選單 → **識別與安全** → **身份識別** → **區間** → 點（根）root
-3. 複製 OCID（格式：`ocid1.tenancy.oc1..xxxxxx`）
-
-### 取得 SSH 公開金鑰
-
-**用途**：建立 instance 後用來 SSH 連線進入 server
-
-1. 在 Oracle Cloud 建立 instance 時，選「**產生金鑰組**」（Generate key pair）
-2. 下載兩個檔案：
-   - `*.key` 或 `*.pem`（私密金鑰，自己保管，連線時用）
-   - `*.pub`（公開金鑰，填入腳本）
-3. 用記事本開啟 `.pub` 檔，複製全部內容（格式：`ssh-rsa AAAA...` 開頭）
-
-或在本機執行 `ssh-keygen` 自己產生。
-
----
-
-### 腳本執行行為
-
-| 狀態 | 說明 |
-|------|------|
-| 初始化 | 自動建立 VCN + 子網路（已存在則跳過）|
-| 搶機循環 | 每隔 `RETRY_INTERVAL` 秒嘗試一次 |
-| 容量不足 | 印出 ❌ 並繼續重試 |
-| 網路逾時 | 印出 ⚠️ 並繼續重試（不會當掉）|
-| 成功 | 印出 ✅ instance ID 並自動停止 |
-
----
-
-## GitHub Actions 自動搶機（推薦）
-
-不需要電腦一直開著，24 小時不間斷自動重試。
-
-### 運作方式
-
-```
-Job 開始
-  └─ 每 90 秒嘗試一次，持續約 330 分鐘（~220 次）
-       ├─ 搶到了 → 自動停用 workflow，結束
-       └─ timeout → 立刻觸發下一個 Job，空窗幾乎為零
-                        └─ 重複循環...
-
-鏈條中斷時：手動到 Actions 頁籤再按一次 Run workflow
-```
-
-| 項目 | 說明 |
-|------|------|
-| 每次 Job 持續時間 | 約 330 分鐘（~220 次嘗試）|
-| 接力方式 | Job 結束時自動觸發下一個，空窗幾乎為零 |
-| 同時執行上限 | 只保留 1 個執行中的 run；重複 run 會被取代 |
-| 鏈條中斷時 | 手動到 Actions 頁籤再按一次 Run workflow |
-| 搶到後 | workflow 自動停用，完全不需要手動操作 |
-| ARM 與 Micro | 各自獨立 workflow，可同時執行互不干擾 |
-
----
-
-## 設定步驟
-
-### Step 1：建立 GitHub 倉庫
-
-建立 **public** 倉庫（public 才有無限制的 Actions 分鐘數）。
-
-### Step 2：產生 OCI API 金鑰
-
-1. Oracle Cloud 主控台 → 右上角頭像 → **使用者設定值**（User settings）
-2. 左側選單 → **我的設定檔**（My profile）→ 上方選單 → **權杖和金鑰**（Tokens and keys）→ **新增 API 金鑰**（Add API key）
-3. 選「**產生 API 金鑰組**」（Generate API key pair）→ 下載私密金鑰（`.pem` 檔）
-4. 按「新增」後複製出現的設定文字，從中取得以下值：
-   - `user`、`fingerprint`、`tenancy`、`region`
-
-### Step 3：設定 GitHub Secrets
-
-到倉庫 → **Settings** → **Secrets and variables** → **Actions** → **New repository secret**
-
-共需設定 **7 個** secret：
-
-| Secret 名稱 | 填入的值 | 取得位置 |
-|------------|---------|----------|
-| `OCI_USER` | `ocid1.user.oc1..xxxxxx` | OCI 主控台 → 我的設定檔 → OCID |
-| `OCI_FINGERPRINT` | `xx:xx:xx:xx:xx` | OCI 主控台 → 我的設定檔 → API 金鑰 → 指紋 |
-| `OCI_TENANCY` | `ocid1.tenancy.oc1..xxxxxx` | OCI 主控台 → 右上角頭像 → 租用戶: XXX → 租用戶 OCID |
-| `OCI_REGION` | 例如 `ap-singapore-1` | OCI 主控台右上角區域名稱 |
-| `OCI_PRIVATE_KEY` | `.pem` 檔案完整內容 | 開啟 Step 2 下載的 `.pem` 檔，複製全部文字（含頭尾 `-----BEGIN/END PRIVATE KEY-----`）|
-| `OCI_COMPARTMENT_ID` | 租用戶或 compartment OCID | 建立 instance 和網路資源的 compartment |
-| `OCI_SSH_PUBLIC_KEY` | SSH `.pub` 檔案完整內容 | 安裝到新 instance 的公開金鑰 |
-
-workflow 使用具備 `actions: write` 權限的 GitHub 內建 token 接力下一次執行，成功後也會自動停用自己，不需要 `GH_PAT`。
-
-### Step 4：推送程式碼到 GitHub
-
-```bash
-git remote add origin https://github.com/你的帳號/你的倉庫名稱.git
-git branch -M main
-git push -u origin main
-```
-
-### Step 5：啟動 workflow
-
-1. 到倉庫 → **Actions** 頁籤
-2. 若 workflow 顯示停用，點 **Enable workflow**
-3. 點 **Run workflow** 手動立刻觸發第一次
-
-ARM 和 Micro 各自有獨立的 workflow，可以同時啟動。
-
----
-
-## 成功後
-
-搶到 instance 後，workflow 會**自動停用**，不需要任何手動操作。
-
-到 Oracle Cloud 主控台 → **Compute** → **執行處理** → 查看公用 IP，即可 SSH 連線：
-
-```bash
-ssh -i 私密金鑰.pem ubuntu@公用IP
-```
-
----
-
-## 注意事項
-
-- OCI API 憑證、compartment ID 和 SSH 公開金鑰全部放在 GitHub Secrets，不進版本控制
-- `.pem` / `.key` / `.pub` 已加入 `.gitignore`，不會被 commit
+Do not commit API credentials, private SSH keys, or local OCI configuration. The connection JSON contains server metadata and commands, never private keys.
